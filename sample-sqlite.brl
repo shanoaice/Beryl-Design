@@ -1,0 +1,311 @@
+// mini_db.brl — Embedded DB query pipeline in Beryl v1-alpha.2
+
+use std::collections::List;
+use std::collections::List::{Cons, Nil};
+use std::ffi::CStr;
+use std::io;
+use std::mem;
+use std::result::Result;
+use std::result::Result::{Err, Ok};
+
+// ---------------------------------------------------------------------------
+// 1. C FFI Boundary
+// ---------------------------------------------------------------------------
+
+extern "C" {
+    type RawDb;
+    type RawStmt;
+
+    [<LinkName("sqlite3_open")>]
+    fn c_open(path: CStr, mut out_db: RawDb) -> i32;
+
+    [<LinkName("sqlite3_close")>]
+    fn c_close(db: RawDb) -> i32;
+
+    [<LinkName("sqlite3_prepare_v2")>]
+    fn c_prepare(db: RawDb, sql: CStr, mut out_stmt: RawStmt) -> i32;
+
+    [<LinkName("sqlite3_bind_int64")>]
+    fn c_bind_i64(stmt: RawStmt, idx: i32, val: i64) -> i32;
+
+    [<LinkName("sqlite3_step")>]
+    fn c_step(stmt: RawStmt) -> i32;
+
+    [<LinkName("sqlite3_column_int64")>]
+    fn c_col_i64(stmt: RawStmt, col: i32) -> i64;
+
+    [<LinkName("sqlite3_column_int")>]
+    fn c_col_i32(stmt: RawStmt, col: i32) -> i32;
+
+    [<LinkName("sqlite3_finalize")>]
+    fn c_finalize(stmt: RawStmt) -> i32;
+}
+
+// ---------------------------------------------------------------------------
+// 2. Domain Types, Attributes & LL(1) Type Forms
+// ---------------------------------------------------------------------------
+
+// Tuple struct (newtype) with bitwise-copyable value layout
+[<Derive(Copy, Eq, Ord, Debug)>]
+type RowId(i64);
+
+// Named struct with Copy + structural derives
+[<Derive(Copy, Eq, Debug)>]
+type Record {
+    id: RowId,
+    score: i32,
+}
+
+// Strict stack-only view (compile error if boxed or returned to heap)
+local type RowView {
+    id: RowId,
+    score: i32,
+}
+
+// Unit structs (ZSTs) for compile-time typestate
+type Unbound;
+type Bound;
+
+// F#-style leading-pipe ADT with unit, tuple, and struct variants
+[<StackFirst; Derive(Copy, Eq, Debug)>]
+type DbError =
+    | OpenFailed(i32)
+    | PrepareFailed(i32)
+    | BindFailed { idx: i32, code: i32 }
+    | StepFailed(i32)
+    | FinalizeFailed(i32)
+    | [<Deprecated>] LegacyBusy
+
+type DbResult@(T: ?Dup) = Result@(T, DbError);
+
+// ---------------------------------------------------------------------------
+// 3. Shared RC Parent + Affine Child with Deterministic Drop
+// ---------------------------------------------------------------------------
+
+// Regular RC type: multiple Queries can share ownership of DbConn.
+// Automatically !Send because RawDb (extern type) defaults to !Send.
+type DbConn {
+    raw: RawDb,
+}
+
+impl Drop for DbConn {
+    fn drop(mut self) {
+        // Runs synchronously when the last reference (including all Queries) drops
+        let _ = unsafe { c_close(self.raw) };
+    }
+}
+
+impl DbConn {
+    pub fn open(path: String) -> DbResult@(DbConn) {
+        let mut raw = unsafe { mem::zeroed@(RawDb)() };
+        let rc = unsafe { c_open(path.as_cstr(), mut raw) };
+        if rc != 0 {
+            return Err(DbError::OpenFailed(rc));
+        }
+        Ok(DbConn { raw })
+    }
+
+    // Immutable borrow of `self` by default; `self.dup()` shares an owning RC handle into the Query
+    pub fn prepare(self, sql: String) -> DbResult@(Query@(Unbound)) {
+        let mut raw = unsafe { mem::zeroed@(RawStmt)() };
+        let rc = unsafe { c_prepare(self.raw, sql.as_cstr(), mut raw) };
+        if rc != 0 {
+            return Err(DbError::PrepareFailed(rc));
+        }
+        Ok(Query {
+            stmt: OwnedStmt { raw },
+            conn: self.dup(), // RC-cloned parent handle keeps DbConn alive
+        })
+    }
+}
+
+// Single-owner wrapper around RawStmt so Query can destructure safely
+affine type OwnedStmt {
+    raw: RawStmt,
+}
+
+impl Drop for OwnedStmt {
+    fn drop(mut self) {
+        let _ = unsafe { c_finalize(self.raw) };
+    }
+}
+
+impl OwnedStmt {
+    // Explicit fallible teardown suppresses the fallback Drop
+    fn finalize(move self) -> DbResult@(()) {
+        let rc = unsafe { c_finalize(self.raw) };
+        unsafe { mem::forget(move self) };
+        if rc != 0 {
+            return Err(DbError::FinalizeFailed(rc));
+        }
+        Ok(())
+    }
+}
+
+// Affine typestate wrapper. Field declaration order guarantees `stmt`
+// finalizes BEFORE `conn` decrements DbConn's refcount.
+affine type Query@(State) {
+    stmt: OwnedStmt,
+    conn: DbConn,
+}
+
+impl Query@(Unbound) {
+    // Consumes Query@(Unbound) and returns Query@(Bound)
+    pub fn bind_i64(move self, idx: i32, val: i64) -> DbResult@(Query@(Bound)) {
+        let rc = unsafe { c_bind_i64(self.stmt.raw, idx, val) };
+        if rc != 0 {
+            return Err(DbError::BindFailed { idx, code: rc });
+        }
+        let Query { stmt, conn } = move self;
+        Ok(Query { stmt, conn })
+    }
+}
+
+impl Query@(Bound) {
+    // Borrows `self` mutably and passes a stack-only `local` RowView to a callback
+    pub fn for_each_row(
+        mut self,
+        on_row: local fn(RowView) -> (),
+    ) -> DbResult@(()) {
+        loop {
+            let rc = unsafe { c_step(self.stmt.raw) };
+            if rc == 100 {
+                let view = RowView {
+                    id: RowId(unsafe { c_col_i64(self.stmt.raw, 0) }),
+                    score: unsafe { c_col_i32(self.stmt.raw, 1) },
+                };
+                on_row(view);
+            } else if rc == 101 {
+                break;
+            } else {
+                return Err(DbError::StepFailed(rc));
+            }
+        }
+        Ok(())
+    }
+}
+
+impl@(S) Query@(S) {
+    // Available in any state; consumes the affine Query and checks C error code
+    pub fn close(move self) -> DbResult@(()) {
+        let Query { stmt, conn } = move self;
+        stmt.finalize!()?;
+        // `conn` drops cleanly here after `stmt` is finalized
+        Ok(())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 4. Traits, Associated Types & GATs
+// ---------------------------------------------------------------------------
+
+trait Container@(C) {
+    type Item;
+    type Mapped@(U);
+
+    fn map@(U)(self, f: fn(Item) -> U) -> Mapped@(U);
+}
+
+impl@(A) Container@(A) for List@(A) {
+    type Item = A;
+    type Mapped@(U) = List@(U);
+
+    fn map@(U)(self, f: fn(A) -> U) -> List@(U) {
+        match self {
+            Nil => Nil,
+            Cons(h, t) => Cons(f(h), t.map(f)),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 5. Verified In-Place Transformations (fip / fbip) & Mut CoW
+// ---------------------------------------------------------------------------
+
+// Strictly tail-recursive, zero allocations, zero silent dup/boxing
+fip fn reverse_acc@(T)(move xs: List@(T), move acc: List@(T)) -> List@(T) {
+    match move xs {
+        Nil => acc,
+        Cons(h, t) => reverse_acc(move t, Cons(h, acc)),
+    }
+}
+
+// Allows recursion on the stack, but reuses every Cons node in place
+// and requires a verified `fip` callback
+fbip fn map_inplace@(T)(
+    move xs: List@(T),
+    f: fip fn(move T) -> T,
+) -> List@(T) {
+    match move xs {
+        Nil => Nil,
+        Cons(h, t) => Cons(f(move h), map_inplace(move t, f)),
+    }
+}
+
+[<Derive(Copy, Debug)>]
+type Stats {
+    count: i32,
+    total_score: i32,
+}
+
+// Mutable borrow on a Copy struct: mutates caller's slot directly in place
+fn add_record(mut stats: Stats, rec: Record) {
+    stats.count += 1;
+    stats.total_score += rec.score;
+}
+
+// ---------------------------------------------------------------------------
+// 6. Entry Point
+// ---------------------------------------------------------------------------
+
+fn run() -> DbResult@(Stats) {
+    let db = DbConn::open("scores.db")?;
+
+    // Typestate progression: Unbound -> Bound
+    let unbound = db.prepare("SELECT id, score FROM scores WHERE score > ?")?;
+    let mut query = unbound.bind_i64!(1, 50)?;
+
+    let mut rows: List@(Record) = Nil;
+
+    // `view` is a `local` RowView; it cannot be stored directly in `rows`,
+    // so the closure copies out the concrete Record fields
+    query.for_each_row(local fn(view: RowView) => {
+        let rec = Record { id: view.id, score: view.score };
+        rows = Cons(rec, rows);
+    })?;
+
+    // Explicit fallible close; using `query` after this line is a compile error
+    query.close!()?;
+
+    // Reverse and double scores completely in place (zero heap allocations)
+    let ordered = reverse_acc(move rows, Nil);
+    let boosted = map_inplace(
+        move ordered,
+        fip fn(move r) => Record { id: r.id, score: r.score * 2 },
+    );
+
+    // Use the GAT-based Container trait to project scores
+    let scores = boosted.map@(i32)(fn(r) => r.score);
+    io::println(scores);
+
+    let mut stats = Stats { count: 0, total_score: 0 };
+    let mut cur = boosted.dup();
+    while true {
+        match move cur {
+            Nil => break,
+            Cons(r, rest) => {
+                add_record(mut stats, r);
+                cur = rest;
+            }
+        }
+    }
+
+    Ok(stats)
+}
+
+fn main() {
+    match run() {
+        Ok(stats) => io::println(stats),
+        Err(err) => io::eprintln(err),
+    }
+}
