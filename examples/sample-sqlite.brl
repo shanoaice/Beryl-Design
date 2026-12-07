@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: 2026 Haoqing Chen
+// SPDX-License-Identifier: Apache-2.0
 // mini_db.brl — Embedded DB query pipeline in Beryl v1-alpha.2
 
 use std::collections::List;

@@ -79,3 +79,15 @@ Beryl's advanced guarantees layer orthogonally over a small functional-RC core i
 3. **Slice 3:** CFG ownership / definite-initialization pass and `affine` single-ownership verification.
 4. **Slice 4:** Traits, GATs, `[<Derive>]`, structural auto traits (`Send`, `Dup`, `Global`), and `RcRaw@(T: ?Dup)`.
 5. **Slice 5:** `[<StackFirst>]`, `local` escape checks, Perceus cell reuse, and `fip`/`fbip` verification.
+
+## License
+
+This repository uses two different licenses depending on the content:
+
+* **Design & Documentation (`docs/`, `README.md`):** Licensed under the
+  [Creative Commons Attribution-ShareAlike 4.0 International License](LICENSE-CC-BY-SA) (CC BY-SA 4.0).
+* **Code & Examples (`src/`, `examples/`):** Licensed under the
+  [Apache License, Version 2.0](LICENSE-APACHE) (Apache-2.0).
+
+Unless explicitly stated otherwise, **all code snippets and examples contained within
+the documentation** are also licensed under Apache-2.0.
