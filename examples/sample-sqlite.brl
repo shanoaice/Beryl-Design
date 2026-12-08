@@ -1,65 +1,69 @@
 // SPDX-FileCopyrightText: 2026 Haoqing Chen
 // SPDX-License-Identifier: Apache-2.0
-// mini_db.brl — Embedded DB query pipeline in Beryl v1-alpha.2
+// sample-sqlite.brl — Embedded DB query pipeline in Beryl v0.3
 
-use std::collections::List;
-use std::collections::List::{Cons, Nil};
-use std::ffi::CStr;
+use std::ffi::{CStr, CString};
 use std::io;
+use std::marker::PhantomData;
 use std::mem;
+use std::ops::LoopCtrl;
+use std::rc::Rc;
 use std::result::Result;
 use std::result::Result::{Err, Ok};
+use std::vec::Vec;
 
 // ---------------------------------------------------------------------------
 // 1. C FFI Boundary
 // ---------------------------------------------------------------------------
 
 extern "C" {
+    #[derive(Copy)]
     type RawDb;
+    #[derive(Copy)]
     type RawStmt;
 
-    [<LinkName("sqlite3_open")>]
+    #[link_name("sqlite3_open")]
     fn c_open(path: CStr, mut out_db: RawDb) -> i32;
 
-    [<LinkName("sqlite3_close")>]
+    #[link_name("sqlite3_close")]
     fn c_close(db: RawDb) -> i32;
 
-    [<LinkName("sqlite3_prepare_v2")>]
+    #[link_name("sqlite3_prepare_v2")]
     fn c_prepare(db: RawDb, sql: CStr, mut out_stmt: RawStmt) -> i32;
 
-    [<LinkName("sqlite3_bind_int64")>]
+    #[link_name("sqlite3_bind_int64")]
     fn c_bind_i64(stmt: RawStmt, idx: i32, val: i64) -> i32;
 
-    [<LinkName("sqlite3_step")>]
+    #[link_name("sqlite3_step")]
     fn c_step(stmt: RawStmt) -> i32;
 
-    [<LinkName("sqlite3_column_int64")>]
+    #[link_name("sqlite3_column_int64")]
     fn c_col_i64(stmt: RawStmt, col: i32) -> i64;
 
-    [<LinkName("sqlite3_column_int")>]
+    #[link_name("sqlite3_column_int")]
     fn c_col_i32(stmt: RawStmt, col: i32) -> i32;
 
-    [<LinkName("sqlite3_finalize")>]
+    #[link_name("sqlite3_finalize")]
     fn c_finalize(stmt: RawStmt) -> i32;
 }
 
 // ---------------------------------------------------------------------------
-// 2. Domain Types, Attributes & LL(1) Type Forms
+// 2. Domain Types, Attributes & Inline Value Layout
 // ---------------------------------------------------------------------------
 
 // Tuple struct (newtype) with bitwise-copyable value layout
-[<Derive(Copy, Eq, Ord, Debug)>]
+#[derive(Copy, Eq, Ord, Debug)]
 type RowId(i64);
 
-// Named struct with Copy + structural derives
-[<Derive(Copy, Eq, Debug)>]
+// Inline Copy structs (no RC header, stack/Vec-flat)
+#[derive(Copy, Eq, Debug)]
 type Record {
     id: RowId,
     score: i32,
 }
 
-// Strict stack-only view (compile error if boxed or returned to heap)
-local type RowView {
+#[derive(Copy, Eq, Debug)]
+type RowView {
     id: RowId,
     score: i32,
 }
@@ -68,61 +72,81 @@ local type RowView {
 type Unbound;
 type Bound;
 
-// F#-style leading-pipe ADT with unit, tuple, and struct variants
-[<StackFirst; Derive(Copy, Eq, Debug)>]
+// F#-style leading-pipe inline ADT with unit, tuple, and struct variants
+#[derive(Copy, Eq, Debug)]
 type DbError =
+    | InvalidPath
     | OpenFailed(i32)
     | PrepareFailed(i32)
     | BindFailed { idx: i32, code: i32 }
     | StepFailed(i32)
     | FinalizeFailed(i32)
-    | [<Deprecated>] LegacyBusy
+    | #[deprecated] LegacyBusy
 
-type DbResult@(T: ?Dup) = Result@(T, DbError);
+type DbResult@(T) = Result@(T, DbError);
 
 // ---------------------------------------------------------------------------
-// 3. Shared RC Parent + Affine Child with Deterministic Drop
+// 3. Rc@(Drop) Parent + Affine Typestate Child
 // ---------------------------------------------------------------------------
 
-// Regular RC type: multiple Queries can share ownership of DbConn.
-// Automatically !Send because RawDb (extern type) defaults to !Send.
-type DbConn {
+// Inner handle owns RawDb and closes it deterministically on RC == 0.
+type DbConnInner {
     raw: RawDb,
 }
 
-impl Drop for DbConn {
+impl Drop for DbConnInner {
     fn drop(mut self) {
-        // Runs synchronously when the last reference (including all Queries) drops
         let _ = unsafe { c_close(self.raw) };
     }
 }
 
+// Shared, Clone handle over Rc@(DbConnInner).
+// Automatically !Send and !Sync because RawDb and Rc default to !Send + !Sync.
+#[derive(Clone)]
+type DbConn {
+    inner: Rc@(DbConnInner),
+}
+
 impl DbConn {
-    pub fn open(path: String) -> DbResult@(DbConn) {
+    // Read-only text APIs take `str` (`remote` UTF-8 borrow view); `CString::new`
+    // validates no interior NUL and allocates a NUL-terminated buffer.
+    pub fn open(path: str) -> DbResult@(DbConn) {
+        let c_path = match CString::new(path) {
+            Ok(c) => c,
+            Err(_) => return Err(DbError::InvalidPath),
+        };
         let mut raw = unsafe { mem::zeroed@(RawDb)() };
-        let rc = unsafe { c_open(path.as_cstr(), mut raw) };
+        let rc = c_path.with_cstr(fn(cstr) => unsafe { c_open(cstr, mut raw) });
         if rc != 0 {
             return Err(DbError::OpenFailed(rc));
         }
-        Ok(DbConn { raw })
+        Ok(DbConn {
+            inner: Rc::new(DbConnInner { raw }),
+        })
     }
 
-    // Immutable borrow of `self` by default; `self.dup()` shares an owning RC handle into the Query
-    pub fn prepare(self, sql: String) -> DbResult@(Query@(Unbound)) {
+    // Immutable borrow of `self`; `self.inner.raw` accesses through Rc's Auto-Deref,
+    // and `self.clone()` explicitly shares an owning RC handle into the Query.
+    pub fn prepare(self, sql: str) -> DbResult@(Query@(Unbound)) {
+        let c_sql = match CString::new(sql) {
+            Ok(c) => c,
+            Err(_) => return Err(DbError::InvalidPath),
+        };
         let mut raw = unsafe { mem::zeroed@(RawStmt)() };
-        let rc = unsafe { c_prepare(self.raw, sql.as_cstr(), mut raw) };
+        let rc = c_sql.with_cstr(fn(cstr) => unsafe { c_prepare(self.inner.raw, cstr, mut raw) });
         if rc != 0 {
             return Err(DbError::PrepareFailed(rc));
         }
         Ok(Query {
             stmt: OwnedStmt { raw },
-            conn: self.dup(), // RC-cloned parent handle keeps DbConn alive
+            conn: self.clone(),
+            phantom: PhantomData,
         })
     }
 }
 
 // Single-owner wrapper around RawStmt so Query can destructure safely
-affine type OwnedStmt {
+type OwnedStmt {
     raw: RawStmt,
 }
 
@@ -133,10 +157,10 @@ impl Drop for OwnedStmt {
 }
 
 impl OwnedStmt {
-    // Explicit fallible teardown suppresses the fallback Drop
+    // Explicit fallible teardown suppresses fallback Drop (unmarked `self` move)
     fn finalize(move self) -> DbResult@(()) {
         let rc = unsafe { c_finalize(self.raw) };
-        unsafe { mem::forget(move self) };
+        unsafe { mem::forget(self) };
         if rc != 0 {
             return Err(DbError::FinalizeFailed(rc));
         }
@@ -145,10 +169,11 @@ impl OwnedStmt {
 }
 
 // Affine typestate wrapper. Field declaration order guarantees `stmt`
-// finalizes BEFORE `conn` decrements DbConn's refcount.
-affine type Query@(State) {
+// finalizes BEFORE `conn` decrements DbConnInner's refcount.
+type Query@(State) {
     stmt: OwnedStmt,
     conn: DbConn,
+    phantom: PhantomData@(State),
 }
 
 impl Query@(Unbound) {
@@ -158,17 +183,20 @@ impl Query@(Unbound) {
         if rc != 0 {
             return Err(DbError::BindFailed { idx, code: rc });
         }
-        let Query { stmt, conn } = move self;
-        Ok(Query { stmt, conn })
+        let Query { stmt, conn, phantom } = self;
+        Ok(Query { stmt, conn, phantom })
     }
 }
 
 impl Query@(Bound) {
-    // Borrows `self` mutably and passes a stack-only `local` RowView to a callback
-    pub fn for_each_row(
+    // Borrows `self` mutably and drives a non-generic `LoopCtrl` monomorphized
+    // `FnMut` callback — usable directly with `with { for! view in query.for_each_row()? { ... } }`.
+    pub fn for_each_row@(F)(
         mut self,
-        on_row: local fn(RowView) -> (),
-    ) -> DbResult@(()) {
+        mut on_row: F,
+    ) -> DbResult@(())
+        where F: FnMut(RowView) -> LoopCtrl
+    {
         loop {
             let rc = unsafe { c_step(self.stmt.raw) };
             if rc == 100 {
@@ -176,78 +204,59 @@ impl Query@(Bound) {
                     id: RowId(unsafe { c_col_i64(self.stmt.raw, 0) }),
                     score: unsafe { c_col_i32(self.stmt.raw, 1) },
                 };
-                on_row(view);
+                match on_row(view) {
+                    LoopCtrl::Continue => {},
+                    LoopCtrl::Break => return Ok(()),
+                }
             } else if rc == 101 {
-                break;
+                return Ok(());
             } else {
                 return Err(DbError::StepFailed(rc));
             }
         }
-        Ok(())
     }
 }
 
 impl@(S) Query@(S) {
+    // Blanket inherent impl (types-and-resources.md §1): coexists with the concrete
+    // Query@(Unbound) / Query@(Bound) impls; `close` resolves here only because
+    // neither concrete impl defines it — concrete impls take priority.
     // Available in any state; consumes the affine Query and checks C error code
     pub fn close(move self) -> DbResult@(()) {
-        let Query { stmt, conn } = move self;
-        stmt.finalize!()?;
+        let Query { stmt, conn, phantom } = self;
+        stmt.finalize()?;
         // `conn` drops cleanly here after `stmt` is finalized
         Ok(())
     }
 }
 
 // ---------------------------------------------------------------------------
-// 4. Traits, Associated Types & GATs
+// 4. Traits, Associated Types, Slices (`[T]`) & Place-Return Mutation
 // ---------------------------------------------------------------------------
 
-trait Container@(C) {
-    type Item;
-    type Mapped@(U);
-
-    fn map@(U)(self, f: fn(Item) -> U) -> Mapped@(U);
+trait Summarizable {
+    type Summary;
+    fn summarize(self) -> Summary;
 }
 
-impl@(A) Container@(A) for List@(A) {
-    type Item = A;
-    type Mapped@(U) = List@(U);
-
-    fn map@(U)(self, f: fn(A) -> U) -> List@(U) {
-        match self {
-            Nil => Nil,
-            Cons(h, t) => Cons(f(h), t.map(f)),
-        }
-    }
-}
-
-// ---------------------------------------------------------------------------
-// 5. Verified In-Place Transformations (fip / fbip) & Mut CoW
-// ---------------------------------------------------------------------------
-
-// Strictly tail-recursive, zero allocations, zero silent dup/boxing
-fip fn reverse_acc@(T)(move xs: List@(T), move acc: List@(T)) -> List@(T) {
-    match move xs {
-        Nil => acc,
-        Cons(h, t) => reverse_acc(move t, Cons(h, acc)),
-    }
-}
-
-// Allows recursion on the stack, but reuses every Cons node in place
-// and requires a verified `fip` callback
-fbip fn map_inplace@(T)(
-    move xs: List@(T),
-    f: fip fn(move T) -> T,
-) -> List@(T) {
-    match move xs {
-        Nil => Nil,
-        Cons(h, t) => Cons(f(move h), map_inplace(move t, f)),
-    }
-}
-
-[<Derive(Copy, Debug)>]
+#[derive(Copy, Debug)]
 type Stats {
     count: i32,
     total_score: i32,
+}
+
+impl Summarizable for Vec@(Record) {
+    type Summary = Stats;
+
+    fn summarize(self) -> Stats {
+        let mut stats = Stats { count: 0, total_score: 0 };
+        let mut i = 0;
+        while i < self.len() {
+            add_record(mut stats, self[i]);
+            i += 1;
+        }
+        stats
+    }
 }
 
 // Mutable borrow on a Copy struct: mutates caller's slot directly in place
@@ -256,8 +265,21 @@ fn add_record(mut stats: Stats, rec: Record) {
     stats.total_score += rec.score;
 }
 
+// Non-storable second-class slice borrow (`[Record]`) — zero allocation, zero RC bump
+fn max_score(rows: [Record]) -> i32 {
+    let mut best = 0;
+    let mut i = 0;
+    while i < rows.len() {
+        if rows[i].score > best {
+            best = rows[i].score;
+        }
+        i += 1;
+    }
+    best
+}
+
 // ---------------------------------------------------------------------------
-// 6. Entry Point
+// 5. Entry Point (`with { for! ... }` + Native Place Mutation)
 // ---------------------------------------------------------------------------
 
 fn run() -> DbResult@(Stats) {
@@ -265,44 +287,38 @@ fn run() -> DbResult@(Stats) {
 
     // Typestate progression: Unbound -> Bound
     let unbound = db.prepare("SELECT id, score FROM scores WHERE score > ?")?;
-    let mut query = unbound.bind_i64!(1, 50)?;
+    let mut query = unbound.bind_i64(1, 50)?;
 
-    let mut rows: List@(Record) = Nil;
+    let mut rows: Vec@(Record) = Vec::new();
 
-    // `view` is a `local` RowView; it cannot be stored directly in `rows`,
-    // so the closure copies out the concrete Record fields
-    query.for_each_row(local fn(view: RowView) => {
-        let rec = Record { id: view.id, score: view.score };
-        rows = Cons(rec, rows);
-    })?;
-
-    // Explicit fallible close; using `query` after this line is a compile error
-    query.close!()?;
-
-    // Reverse and double scores completely in place (zero heap allocations)
-    let ordered = reverse_acc(move rows, Nil);
-    let boosted = map_inplace(
-        move ordered,
-        fip fn(move r) => Record { id: r.id, score: r.score * 2 },
-    );
-
-    // Use the GAT-based Container trait to project scores
-    let scores = boosted.map@(i32)(fn(r) => r.score);
-    io::println(scores);
-
-    let mut stats = Stats { count: 0, total_score: 0 };
-    let mut cur = boosted.dup();
-    while true {
-        match move cur {
-            Nil => break,
-            Cons(r, rest) => {
-                add_record(mut stats, r);
-                cur = rest;
+    // `with { for! ... }` lowers linearly to a stack-borrowing `fn(RowView)` closure,
+    // allowing direct mutation of `rows` and `?` / `return` / `break` propagation.
+    with {
+        for! view in query.for_each_row()? {
+            if view.score < 0 {
+                continue;
             }
+            rows.push(Record { id: view.id, score: view.score });
         }
     }
 
-    Ok(stats)
+    // Explicit fallible close (unmarked move); using `query` after this line is a compile error
+    query.close()?;
+
+    // In-place element mutation via CPS `IndexMut` + MIR Inline Beta-Reduction
+    let mut i = 0;
+    while i < rows.len() {
+        rows[i].score += 10;
+        i += 1;
+    }
+
+    // Call-site lock order (memory-and-ownership.md §3): arguments evaluate first,
+    // then `mut` receiver/argument projections open — `v.push(v.len())` is legal;
+    // same-container mixes like `bar(mut v[i], v[j])` are statically rejected.
+    let best = max_score(rows[..]);
+    io::println(best);
+
+    Ok(rows.summarize())
 }
 
 fn main() {
